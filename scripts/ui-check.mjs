@@ -134,6 +134,16 @@ try {
     'new game',
   );
 
+  const cells = await evalJS(
+    'Array.from(document.querySelectorAll(".square")).map((el) => { const r = el.getBoundingClientRect(); return [r.width, r.height]; })',
+  );
+  const [cellW, cellH] = cells[0];
+  check(
+    cells.every(([w, h]) => Math.abs(w - cellW) < 0.5 && Math.abs(h - cellH) < 0.5),
+    'all 64 cells keep an identical size (empty rows included)',
+  );
+  check(Math.abs(cellW - cellH) < 0.5, 'cells are square');
+
   check(true, `page loaded: ${await evalJS('document.title')}`);
   check(await evalJS('document.querySelectorAll(".piece").length') === 32, 'initial position has 32 pieces');
 
