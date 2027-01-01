@@ -14,13 +14,13 @@ import (
 // maxExtractedSize bounds the executable we are willing to extract.
 const maxExtractedSize = 512 << 20
 
-// ExtractStockfish safely extracts the Stockfish executable from a tar.gz
-// archive into destDir/stockfish and returns its path.
+// ExtractTarBinary safely extracts the executable named binaryName from a
+// tar.gz archive into destDir/binaryName and returns its path.
 //
 // Entries are only accepted when they are regular files or directories whose
 // cleaned path stays inside destDir. Symlinks, hardlinks, device files and
 // path traversal are rejected outright.
-func ExtractStockfish(archivePath, destDir string) (string, error) {
+func ExtractTarBinary(archivePath, destDir, binaryName string) (string, error) {
 	f, err := os.Open(archivePath)
 	if err != nil {
 		return "", err
@@ -64,13 +64,13 @@ func ExtractStockfish(archivePath, destDir string) (string, error) {
 			continue
 		case tar.TypeReg:
 			base := filepath.Base(name)
-			if extracted != "" || !strings.HasPrefix(base, "stockfish") {
+			if extracted != "" || !strings.HasPrefix(base, binaryName) {
 				continue
 			}
 			if hdr.Size > maxExtractedSize {
 				return "", fmt.Errorf("archive entry too large: %q", hdr.Name)
 			}
-			dest := filepath.Join(root, "stockfish")
+			dest := filepath.Join(root, binaryName)
 			if err := writeLimited(dest, tr, maxExtractedSize); err != nil {
 				return "", err
 			}
@@ -80,9 +80,38 @@ func ExtractStockfish(archivePath, destDir string) (string, error) {
 		}
 	}
 	if extracted == "" {
-		return "", errors.New("archive does not contain a Stockfish executable")
+		return "", fmt.Errorf("archive does not contain a %s executable", binaryName)
 	}
 	return extracted, nil
+}
+
+// ExtractRawBinary copies a downloaded bare executable into
+// destDir/binaryName, enforcing the same size bound as tar extraction.
+func ExtractRawBinary(downloadPath, destDir, binaryName string) (string, error) {
+	st, err := os.Stat(downloadPath)
+	if err != nil {
+		return "", err
+	}
+	if st.Size() > maxExtractedSize {
+		return "", errors.New("downloaded file exceeds size limit")
+	}
+	root, err := filepath.Abs(destDir)
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		return "", err
+	}
+	f, err := os.Open(downloadPath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	dest := filepath.Join(root, binaryName)
+	if err := writeLimited(dest, f, maxExtractedSize); err != nil {
+		return "", err
+	}
+	return dest, nil
 }
 
 func writeLimited(dest string, r io.Reader, limit int64) error {

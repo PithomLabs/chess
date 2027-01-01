@@ -10,6 +10,8 @@ const els = {
   colorSelect: document.getElementById('color-select'),
   newGame: document.getElementById('new-game'),
   flipBoard: document.getElementById('flip-board'),
+  engineSelect: document.getElementById('engine-select'),
+  engineHint: document.getElementById('engine-hint'),
   downloadEngine: document.getElementById('download-engine'),
   downloadProgress: document.getElementById('download-progress'),
   downloadBar: document.getElementById('download-bar'),
@@ -30,7 +32,19 @@ const state = {
   pendingPromotion: null,
   errorTimer: null,
   busy: false,
+  catalogueSig: '',
 };
+
+function humanBytes(n) {
+  if (!n) return '';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) {
+    n /= 1024;
+    i++;
+  }
+  return `${i === 0 ? n : Math.round(n)} ${units[i]}`;
+}
 
 async function api(path, body) {
   const init = { method: 'GET' };
@@ -231,16 +245,64 @@ async function submitMove(from, to, promotion) {
   }
 }
 
+function syncEngineSelect(e, engines, updateRunning) {
+  const sig = engines.map((x) => [x.id, x.installed ? x.version || '1' : '0', x.sizeBytes || 0].join(':')).join('|');
+  if (sig !== state.catalogueSig) {
+    state.catalogueSig = sig;
+    const prev = document.activeElement === els.engineSelect ? els.engineSelect.value : null;
+    els.engineSelect.innerHTML = '';
+    for (const x of engines) {
+      const opt = document.createElement('option');
+      opt.value = x.id;
+      opt.textContent = x.installed ? x.name : `${x.name} — not installed`;
+      els.engineSelect.appendChild(opt);
+    }
+    if (prev) els.engineSelect.value = prev;
+  }
+  if (document.activeElement !== els.engineSelect) {
+    els.engineSelect.value = e.selectedId || '';
+  }
+  els.engineSelect.disabled = !!updateRunning;
+}
+
+function renderEngineHint(e, sel, act, activeName, selName) {
+  let msg = '';
+  if (e.pendingRestart) msg = `${activeName} update ready — starts next game`;
+  else if (sel && act && sel.id !== act.id) {
+    msg = sel.installed
+      ? `${selName} from next game · now playing ${activeName}`
+      : `${selName} not installed — playing ${activeName}`;
+  } else if (sel && !sel.installed) msg = `${selName} not installed`;
+  if (msg || !sel) {
+    els.engineHint.textContent = msg;
+    return;
+  }
+  els.engineHint.textContent = '';
+  els.engineHint.append(document.createTextNode(`${selName} · ${sel.licence} · `));
+  const link = document.createElement('a');
+  link.href = sel.sourceUrl;
+  link.target = '_blank';
+  link.rel = 'noreferrer';
+  link.textContent = 'source';
+  els.engineHint.appendChild(link);
+}
+
 function renderChrome() {
   if (!state.status) return;
   const g = state.status.game;
   const e = state.status.engine;
+  const engines = e.engines || [];
+  const sel = engines.find((x) => x.id === e.selectedId) || null;
+  const act = engines.find((x) => x.id === e.id) || null;
+  const activeName = act?.name || sel?.name || 'Engine';
+  const selName = sel?.name || activeName;
+  const u = e.update || {};
 
   let status;
   if (g.gameOver) status = g.resultText || 'Game over.';
   else if (g.turn === g.playerColor) status = g.inCheck ? 'Your turn — check!' : 'Your turn';
-  else if (g.engineThinking) status = 'Stockfish is thinking…';
-  else status = "Stockfish's turn";
+  else if (g.engineThinking) status = `${activeName} is thinking…`;
+  else status = `${activeName}'s turn`;
   els.statusLine.textContent = status;
 
   const subs = [];
@@ -248,29 +310,35 @@ function renderChrome() {
   if (g.gameOver) subs.push(`Moves played: ${g.moveCount}`);
   els.substatusLine.textContent = subs.join(' · ');
 
-  const u = e.update || {};
   els.engineDot.className = 'dot';
   if (u.running) {
     els.engineDot.classList.add('busy');
-    els.engineLabel.textContent = 'Getting Stockfish…';
+    els.engineLabel.textContent = `Getting ${selName}…`;
   } else if (!e.installed) {
     els.engineDot.classList.add('bad');
-    els.engineLabel.textContent = 'Stockfish not installed';
+    els.engineLabel.textContent = `${activeName} not installed`;
   } else if (g.engineThinking) {
     els.engineDot.classList.add('busy');
-    els.engineLabel.textContent = `${e.name || 'Stockfish'} thinking`;
+    els.engineLabel.textContent = `${e.name || activeName} thinking`;
   } else if (e.lastError) {
     els.engineDot.classList.add('bad');
     els.engineLabel.textContent = 'Engine error';
   } else {
     els.engineDot.classList.add('ready');
-    els.engineLabel.textContent = `${e.name || 'Stockfish'} ready`;
+    els.engineLabel.textContent = `${e.name || activeName} ready`;
   }
 
+  syncEngineSelect(e, engines, u.running);
   els.downloadProgress.classList.toggle('hidden', !u.running && u.stage !== 'error');
   els.downloadBar.style.width = `${Math.max(0, Math.min(100, u.percent || 0))}%`;
   els.downloadMessage.textContent = u.message || '';
   els.downloadEngine.disabled = !!u.running;
+  els.downloadEngine.textContent = u.running
+    ? `Getting ${selName}…`
+    : !sel?.installed
+      ? `Download ${selName}${sel?.sizeBytes ? ` · ${humanBytes(sel.sizeBytes)}` : ''}`
+      : `Update ${selName}`;
+  renderEngineHint(e, sel, act, activeName, selName);
 }
 
 function showError(message) {
@@ -294,6 +362,15 @@ els.newGame.addEventListener('click', async () => {
 els.flipBoard.addEventListener('click', () => {
   state.orientation = state.orientation === 'w' ? 'b' : 'w';
   renderBoard();
+});
+
+els.engineSelect.addEventListener('change', async () => {
+  try {
+    applyStatus(await api('/api/engine/select', { engineId: els.engineSelect.value }));
+  } catch (err) {
+    showError(err.message);
+    await refresh();
+  }
 });
 
 els.downloadEngine.addEventListener('click', async () => {

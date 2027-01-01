@@ -27,22 +27,68 @@ type StatusResponse struct {
 // EngineStatus is the safe, path-free view of the engine and updater.
 type EngineStatus struct {
 	engine.Snapshot
-	Installed bool           `json:"installed"`
-	Version   string         `json:"version,omitempty"`
-	Update    updater.Status `json:"update"`
+	ID             string               `json:"id,omitempty"` // active engine (this game)
+	SelectedID     string               `json:"selectedId"`   // chosen for the next new game
+	Installed      bool                 `json:"installed"`    // active engine installed
+	Version        string               `json:"version,omitempty"`
+	Engines        []EngineCatalogEntry `json:"engines"`
+	PendingRestart bool                 `json:"pendingRestart,omitempty"`
+	Update         updater.Status       `json:"update"` // selected engine's updater
+}
+
+// EngineCatalogEntry is one downloadable engine's public state.
+type EngineCatalogEntry struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Licence   string `json:"licence"`
+	SourceURL string `json:"sourceUrl"`
+	Installed bool   `json:"installed"`
+	Version   string `json:"version,omitempty"`
+	SizeBytes int64  `json:"sizeBytes,omitempty"` // download size, when known
 }
 
 func (s *Server) status() StatusResponse {
-	_, tag, installed := s.layout.Installed()
+	s.engineMu.Lock()
+	selectedID, activeID, pending := s.selectedID, s.activeID, s.pendingRestart
+	s.engineMu.Unlock()
+
+	entries := make([]EngineCatalogEntry, 0, len(updater.Catalogue))
+	activeInstalled, activeVersion := false, ""
+	for _, def := range updater.Catalogue {
+		slot := s.slots[def.ID]
+		_, tag, ok := slot.layout.Installed()
+		size, _ := slot.updater.CachedAssetSize()
+		entries = append(entries, EngineCatalogEntry{
+			ID: def.ID, Name: def.Name, Licence: def.Licence, SourceURL: def.SourceURL,
+			Installed: ok, Version: tag, SizeBytes: size,
+		})
+		if def.ID == activeID {
+			activeInstalled, activeVersion = ok, tag
+		}
+	}
+	upd := updater.Status{}
+	if slot := s.slots[selectedID]; slot != nil {
+		upd = slot.updater.Status()
+	}
 	return StatusResponse{
 		Game: s.game.Status(),
 		Engine: EngineStatus{
-			Snapshot:  s.engine.Snapshot(),
-			Installed: installed,
-			Version:   tag,
-			Update:    s.updater.Status(),
+			Snapshot:       s.engine.Snapshot(),
+			ID:             activeID,
+			SelectedID:     selectedID,
+			Installed:      activeInstalled || s.engine.Binary() != "",
+			Version:        activeVersion,
+			Engines:        entries,
+			PendingRestart: pending,
+			Update:         upd,
 		},
 	}
+}
+
+func (s *Server) selectedSlot() *engineSlot {
+	s.engineMu.Lock()
+	defer s.engineMu.Unlock()
+	return s.slots[s.selectedID]
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
@@ -72,6 +118,7 @@ func (s *Server) handleNewGame(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.cancelSearch()
+	s.activateSelectedEngine()
 	s.game.NewGame(color)
 	s.maybeEngineMove()
 	writeJSON(w, http.StatusOK, s.status())
@@ -106,15 +153,50 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdate(w http.ResponseWriter, _ *http.Request) {
-	s.cancelSearch()
-	if !s.updater.Start(s.baseCtx) {
-		writeError(w, http.StatusConflict, "a Stockfish update is already running")
+	slot := s.selectedSlot()
+	if slot == nil {
+		writeError(w, http.StatusConflict, "no engine selected")
+		return
+	}
+	// Downloads never disturb the running game: the new binary is only
+	// swapped in at the next new game (see onEngineInstalled).
+	if !slot.updater.Start(s.baseCtx) {
+		writeError(w, http.StatusConflict, "a "+slot.def.Name+" download is already running")
 		return
 	}
 	writeJSON(w, http.StatusAccepted, s.status())
 }
 
-// maybeEngineMove starts an asynchronous Stockfish search when it is the
+// handleEngineSelect records the engine chosen for the next new game.
+// It deliberately does not restart the engine or disturb any search:
+// the active opponent changes only at a new game boundary.
+func (s *Server) handleEngineSelect(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		EngineID string `json:"engineId"`
+	}
+	if !decodeJSON(w, r, &req, false) {
+		return
+	}
+	if _, ok := updater.EngineByID(req.EngineID); !ok {
+		writeError(w, http.StatusBadRequest, "unknown engine")
+		return
+	}
+	if slot := s.slots[req.EngineID]; slot != nil && slot.updater.Status().Running {
+		writeError(w, http.StatusConflict, "an engine download is already running")
+		return
+	}
+	if err := savePreferences(s.dirs, preferences{EngineID: req.EngineID}); err != nil {
+		s.log.Printf("save engine selection: %v", err)
+		writeError(w, http.StatusInternalServerError, "could not save engine selection")
+		return
+	}
+	s.engineMu.Lock()
+	s.selectedID = req.EngineID
+	s.engineMu.Unlock()
+	writeJSON(w, http.StatusOK, s.status())
+}
+
+// maybeEngineMove starts an asynchronous engine search when it is the
 // engine's turn. HTTP handlers never block on the search.
 func (s *Server) maybeEngineMove() {
 	fen, gen, seq, ok := s.game.BeginEngineSearch()
@@ -145,7 +227,7 @@ func (s *Server) maybeEngineMove() {
 	}()
 }
 
-// cancelSearch stops any running Stockfish search and invalidates its reply.
+// cancelSearch stops any running engine search and invalidates its reply.
 func (s *Server) cancelSearch() {
 	s.searchMu.Lock()
 	cancel := s.searchCancel
@@ -157,16 +239,75 @@ func (s *Server) cancelSearch() {
 	s.game.CancelEngineSearch()
 }
 
-// onEngineInstalled restarts the engine on the newly activated binary and
-// lets it move if the current game waits for it.
-func (s *Server) onEngineInstalled(tag string) {
-	ctx, cancel := context.WithTimeout(s.baseCtx, 60*time.Second)
-	defer cancel()
-	if err := s.engine.Restart(ctx, s.layout.BinaryPath(tag)); err != nil {
-		s.log.Printf("engine restart after install: %v", err)
+// onEngineInstalled records a completed download. The running process is
+// never swapped mid-game: an update to the active engine becomes pending
+// until the next new game, and an install of the selected engine while
+// no engine is active at all activates immediately so a waiting game can
+// proceed.
+func (s *Server) onEngineInstalled(id, _ string) {
+	s.engineMu.Lock()
+	if id == s.activeID {
+		s.pendingRestart = true
+		s.engineMu.Unlock()
 		return
 	}
-	s.maybeEngineMove()
+	activateNow := s.activeID == "" && id == s.selectedID
+	s.engineMu.Unlock()
+	if activateNow {
+		s.activateSelectedEngine()
+		s.maybeEngineMove()
+	}
+}
+
+// activateSelectedEngine switches the running process to the engine
+// selected for this game boundary: the selection when installed, else
+// the current active engine, else any installed engine in catalogue
+// order. It is a no-op when nothing is installed or the right binary is
+// already running.
+func (s *Server) activateSelectedEngine() {
+	s.engineMu.Lock()
+	defer s.engineMu.Unlock()
+
+	targetID := ""
+	candidates := []string{s.selectedID, s.activeID}
+	for _, def := range updater.Catalogue {
+		candidates = append(candidates, def.ID)
+	}
+	for _, id := range candidates {
+		if slot := s.slots[id]; slot != nil {
+			if _, _, ok := slot.layout.Installed(); ok {
+				targetID = id
+				break
+			}
+		}
+	}
+	if targetID == "" {
+		return
+	}
+	slot := s.slots[targetID]
+	bin, _, _ := slot.layout.Installed()
+	if targetID == s.activeID && !s.pendingRestart && s.engine.Binary() == bin {
+		return
+	}
+
+	restart := func(path string) error {
+		ctx, cancel := context.WithTimeout(s.baseCtx, 60*time.Second)
+		defer cancel()
+		return s.engine.Restart(ctx, path)
+	}
+	if err := restart(bin); err != nil {
+		s.log.Printf("engine activation failed for %s: %v", slot.def.Name, err)
+		// Best effort: put the previous engine back so play can continue.
+		if prev := s.slots[s.activeID]; prev != nil {
+			if prevBin, _, ok := prev.layout.Installed(); ok && prevBin != bin {
+				_ = restart(prevBin)
+			}
+		}
+		return
+	}
+	s.activeID = targetID
+	s.pendingRestart = false
+	s.game.SetOpponentName(slot.def.Name)
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

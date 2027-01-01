@@ -76,7 +76,7 @@ func runUpdate(t *testing.T, u *Updater) Status {
 
 func newTestUpdater(t *testing.T, l Layout, ts *httptest.Server) *Updater {
 	t.Helper()
-	u := New(l, ts.Client())
+	u := New(mustDef(t, "stockfish"), l, ts.Client())
 	u.SetReleaseURL(ts.URL + "/release")
 	u.SetArch("amd64")
 	return u
@@ -89,12 +89,15 @@ func TestUpdateInstallsValidatedEngine(t *testing.T) {
 	ts := newReleaseServer(t, &releaseFixture{tag: "sf_test", archive: archive, checksum: hex.EncodeToString(sum[:])})
 
 	u := newTestUpdater(t, l, ts)
-	var installedTag string
-	u.SetOnInstalled(func(tag string) { installedTag = tag })
+	var installedID, installedTag string
+	u.SetOnInstalled(func(id, tag string) { installedID, installedTag = id, tag })
 
 	st := runUpdate(t, u)
 	if st.Stage != "done" {
 		t.Fatalf("update failed: %+v", st)
+	}
+	if installedID != "stockfish" {
+		t.Errorf("installed callback id = %q", installedID)
 	}
 	if installedTag != "sf_test" {
 		t.Errorf("installed callback tag = %q", installedTag)
@@ -103,7 +106,7 @@ func TestUpdateInstallsValidatedEngine(t *testing.T) {
 	if !ok || tag != "sf_test" {
 		t.Fatalf("Installed() = %q, %q, %v", bin, tag, ok)
 	}
-	if _, err := ValidateUCI(context.Background(), bin); err != nil {
+	if _, err := ValidateUCI(context.Background(), bin, "Stockfish"); err != nil {
 		t.Fatalf("installed engine should validate: %v", err)
 	}
 }
@@ -142,7 +145,7 @@ func TestFailedUpdatePreservesWorkingInstallation(t *testing.T) {
 	if !ok || tag != "sf_good" {
 		t.Fatalf("previous installation lost: %q, %q, %v", bin, tag, ok)
 	}
-	if _, err := ValidateUCI(context.Background(), bin); err != nil {
+	if _, err := ValidateUCI(context.Background(), bin, "Stockfish"); err != nil {
 		t.Fatalf("previous engine no longer works: %v", err)
 	}
 }
@@ -155,7 +158,7 @@ func TestUpdateUsesCacheWhenOffline(t *testing.T) {
 		t.Fatalf("initial install failed: %+v", st)
 	}
 
-	u := New(l, &http.Client{})
+	u := New(mustDef(t, "stockfish"), l, &http.Client{})
 	u.SetReleaseURL("http://127.0.0.1:1/release") // unreachable
 	u.SetArch("amd64")
 	st := runUpdate(t, u)

@@ -39,11 +39,16 @@
           </label>
           <button id="new-game" type="button">New Game</button>
         </div>
+        <label class="field">
+          <span>Opponent</span>
+          <select id="engine-select"></select>
+        </label>
         <button id="flip-board" type="button" class="secondary">Flip Board</button>
         <div class="engine-box">
-          <button id="download-engine" type="button" class="secondary">Download / Update Stockfish</button>
+          <button id="download-engine" type="button" class="secondary">Download engine</button>
           <div id="download-progress" class="progress hidden"><div id="download-bar" class="progress-bar"></div></div>
           <div id="download-message" class="hint"></div>
+          <div id="engine-hint" class="hint"></div>
         </div>
       </div>
 

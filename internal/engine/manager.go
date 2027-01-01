@@ -1,4 +1,4 @@
-// Package engine manages a persistent Stockfish process over the UCI
+// Package engine manages a persistent UCI engine process over the UCI
 // protocol: startup handshake, option discovery, adaptive configuration,
 // searches, cancellation and crash recovery.
 package engine
@@ -18,8 +18,8 @@ import (
 var (
 	// ErrNotRunning is returned when an operation needs a live engine.
 	ErrNotRunning = errors.New("engine is not running")
-	// ErrNoBinary is returned when no Stockfish executable is configured.
-	ErrNoBinary = errors.New("stockfish binary is not installed")
+	// ErrNoBinary is returned when no engine executable is configured.
+	ErrNoBinary = errors.New("engine binary is not installed")
 	// ErrCrashed is returned when the engine process exits unexpectedly.
 	ErrCrashed = errors.New("engine process exited unexpectedly")
 )
@@ -51,7 +51,7 @@ type Snapshot struct {
 	LastError  string  `json:"lastError,omitempty"`
 }
 
-// Manager owns a single Stockfish process.
+// Manager owns a single engine process.
 type Manager struct {
 	opMu sync.Mutex // serializes UCI operations (init, search, restart)
 
@@ -73,7 +73,7 @@ type Manager struct {
 	lastErr string
 }
 
-// New creates a manager for the given Stockfish binary. The binary may be
+// New creates a manager for the given engine binary. The binary may be
 // empty until an engine has been installed; threads and hashMB are the
 // adaptive configuration to apply when the engine starts.
 func New(binary string, threads, hashMB int) *Manager {
@@ -183,7 +183,7 @@ func (m *Manager) startLocked(ctx context.Context) error {
 	}
 	cmd.Stderr = io.Discard
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start stockfish: %w", err)
+		return fmt.Errorf("start engine: %w", err)
 	}
 
 	lines := make(chan string, 128)
@@ -240,8 +240,8 @@ func (m *Manager) startLocked(ctx context.Context) error {
 		case strings.HasPrefix(line, "id name "):
 			name := strings.TrimSpace(strings.TrimPrefix(line, "id name "))
 			info := Info{Name: name}
-			if rest, ok := strings.CutPrefix(name, "Stockfish "); ok {
-				info.Version = strings.Fields(rest)[0]
+			if fields := strings.Fields(name); len(fields) > 1 {
+				info.Version = fields[1]
 			}
 			m.mu.Lock()
 			m.info = info
@@ -320,9 +320,12 @@ func (m *Manager) applySpinLocked(name string, value int) {
 }
 
 // calibrateLocked measures engine speed with a short fixed-node search and
-// derives the adaptive thinking budget. Failures are non-fatal.
+// derives the adaptive thinking budget. Failures are non-fatal. The node
+// count is large enough that fixed startup overhead does not dominate
+// the measurement (at 20k nodes Reckless measured 264k NPS against a
+// sustained ~2-3M, pinning it to the 1s floor).
 func (m *Manager) calibrateLocked(ctx context.Context) {
-	const nodes = 20000
+	const nodes = 500000
 	if err := m.send("position startpos"); err != nil {
 		return
 	}

@@ -35,11 +35,29 @@ type Game struct {
 	searchSeq      uint64
 	engineThinking bool
 	lastMove       string
+	opponentName   string
 }
 
 // NewGame creates a fresh game where the human plays the given color.
 func NewGame(playerColor chess.Color) *Game {
-	return &Game{g: chess.NewGame(), playerColor: playerColor}
+	return &Game{g: chess.NewGame(), playerColor: playerColor, opponentName: "Stockfish"}
+}
+
+// SetOpponentName sets the display name used in result and status text.
+func (g *Game) SetOpponentName(name string) {
+	if name == "" {
+		return
+	}
+	g.mu.Lock()
+	g.opponentName = name
+	g.mu.Unlock()
+}
+
+func (g *Game) opponentNameLocked() string {
+	if g.opponentName == "" {
+		return "the engine"
+	}
+	return g.opponentName
 }
 
 func colorChar(c chess.Color) string {
@@ -108,7 +126,7 @@ func (g *Game) resultTextLocked(out chess.Outcome, method chess.Method) string {
 		if humanWon {
 			return "Checkmate — you win!"
 		}
-		return "Checkmate — Stockfish wins."
+		return fmt.Sprintf("Checkmate — %s wins.", g.opponentNameLocked())
 	case chess.Draw:
 		switch method {
 		case chess.Stalemate:
@@ -151,7 +169,7 @@ func (g *Game) HumanMove(from, to, promotion string) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.engineThinking {
-		return errors.New("Stockfish is still thinking")
+		return fmt.Errorf("%s is still thinking", g.opponentNameLocked())
 	}
 	if g.overLocked() {
 		return errors.New("the game is over")
@@ -187,7 +205,7 @@ func (g *Game) BeginEngineSearch() (fen string, gen, seq uint64, ok bool) {
 	return g.g.FEN(), g.generation, g.searchSeq, true
 }
 
-// EndEngineSearch applies Stockfish's reply if it still belongs to the
+// EndEngineSearch applies the engine's reply if it still belongs to the
 // current game and search.
 func (g *Game) EndEngineSearch(gen, seq uint64, uci string) error {
 	g.mu.Lock()

@@ -4,7 +4,7 @@
 //
 // Usage: node scripts/ui-check.mjs <app-url> [screenshot.png]
 // Requires a running simple-chess instance (use --no-open-browser).
-// If Stockfish is installed in that instance, the engine reply is checked too.
+// If an engine is installed in that instance, the engine reply is checked too.
 
 import { spawn } from 'node:child_process';
 import { mkdtempSync, writeFileSync } from 'node:fs';
@@ -147,6 +147,15 @@ try {
   check(true, `page loaded: ${await evalJS('document.title')}`);
   check(await evalJS('document.querySelectorAll(".piece").length') === 32, 'initial position has 32 pieces');
 
+  const engineOptions = await evalJS('document.getElementById("engine-select").options.length');
+  check(engineOptions >= 2, 'engine selector populated');
+  await evalJS(`(() => { const s = document.getElementById('engine-select'); s.value = 'reckless'; s.dispatchEvent(new Event('change')); return true; })()`);
+  await waitFor(
+    async () => (await evalJS('fetch("/api/status").then((r) => r.json()).then((s) => s.engine.selectedId)')) === 'reckless',
+    'engine selection saved',
+  );
+  check(true, 'engine selection saved for next game');
+
   const firstSquare = () => evalJS('document.querySelector(".board .square").dataset.square');
   check((await firstSquare()) === 'a8', 'white orientation starts at a8');
 
@@ -166,10 +175,10 @@ try {
   if (engineInstalled) {
     await waitFor(
       async () => (await evalJS('fetch("/api/status").then((r) => r.json()).then((s) => s.game.moveCount)')) >= 2,
-      'Stockfish reply',
+      'engine reply',
       30000,
     );
-    console.log('PASS: Stockfish replied automatically');
+    console.log('PASS: engine replied automatically');
 
     // Drag-and-drop d2-d4 now that it is the human's turn again.
     await waitFor(
@@ -191,7 +200,7 @@ try {
       check(true, 'drag-and-drop move applied');
     }
   } else {
-    console.log('SKIP: Stockfish not installed in this instance; engine reply not checked');
+    console.log('SKIP: no engine installed in this instance; engine reply not checked');
   }
 
   check(await evalJS('document.getElementById("error-box").classList.contains("hidden")'), 'no error message shown');

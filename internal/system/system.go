@@ -54,6 +54,46 @@ func EnsureDirs(d Dirs) error {
 	return nil
 }
 
+// CPUFeatures holds the SIMD capabilities relevant to engine asset
+// selection. Engines ship different builds (generic/AVX2/AVX-512), and
+// picking a build the CPU cannot run crashes the engine at startup.
+type CPUFeatures struct {
+	AVX2   bool
+	AVX512 bool
+}
+
+// cpuInfoPath is a variable so tests can point at a fixture.
+var cpuInfoPath = "/proc/cpuinfo"
+
+// ParseCPUFlags parses one "flags" line from /proc/cpuinfo.
+func ParseCPUFlags(line string) CPUFeatures {
+	var f CPUFeatures
+	for _, tok := range strings.Fields(line) {
+		switch {
+		case tok == "avx2":
+			f.AVX2 = true
+		case strings.HasPrefix(tok, "avx512"):
+			f.AVX512 = true
+		}
+	}
+	return f
+}
+
+// ReadCPUFeatures reads the first processor's flags from /proc/cpuinfo.
+// It returns a zero value (generic builds only) when unavailable.
+func ReadCPUFeatures() CPUFeatures {
+	data, err := os.ReadFile(cpuInfoPath)
+	if err != nil {
+		return CPUFeatures{}
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "flags") {
+			return ParseCPUFlags(line)
+		}
+	}
+	return CPUFeatures{}
+}
+
 // LogicalCPUs reports the number of logical processors.
 func LogicalCPUs() int { return runtime.NumCPU() }
 

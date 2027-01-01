@@ -50,6 +50,21 @@ func TestResolveDirs(t *testing.T) {
 	}
 }
 
+func TestParseCPUFlags(t *testing.T) {
+	avx2 := ParseCPUFlags("flags\t\t: fpu mmx sse sse2 avx avx2 bmi2 popcnt")
+	if !avx2.AVX2 || avx2.AVX512 {
+		t.Errorf("avx2-only flags parsed as %+v", avx2)
+	}
+	avx512 := ParseCPUFlags("flags\t\t: avx2 avx512f avx512bw")
+	if !avx512.AVX2 || !avx512.AVX512 {
+		t.Errorf("avx512 flags parsed as %+v", avx512)
+	}
+	none := ParseCPUFlags("flags\t\t: fpu mmx sse")
+	if none.AVX2 || none.AVX512 {
+		t.Errorf("plain flags parsed as %+v", none)
+	}
+}
+
 func TestEnsureDirs(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "nested", "app")
 	d := ResolveDirs(root)

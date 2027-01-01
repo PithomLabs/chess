@@ -11,9 +11,10 @@ import (
 )
 
 // ValidateUCI runs the candidate binary, performs the UCI handshake and a
-// readiness check, and returns the engine identity. This proves the binary is
+// readiness check, and returns the engine identity. The engine's reported
+// name must start with expectedPrefix. This proves the binary is
 // executable on this machine before it is ever activated.
-func ValidateUCI(ctx context.Context, binary string) (string, error) {
+func ValidateUCI(ctx context.Context, binary, expectedPrefix string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 
@@ -63,8 +64,8 @@ func ValidateUCI(ctx context.Context, binary string) (string, error) {
 			break
 		}
 	}
-	if name == "" || !strings.HasPrefix(name, "Stockfish") {
-		return "", fmt.Errorf("downloaded binary does not identify as Stockfish (got %q)", name)
+	if name == "" || !strings.HasPrefix(name, expectedPrefix) {
+		return "", fmt.Errorf("downloaded binary does not identify as %s (got %q)", expectedPrefix, name)
 	}
 	if err := send("isready"); err != nil {
 		return "", err

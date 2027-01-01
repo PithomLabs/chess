@@ -1,4 +1,4 @@
-// Package server wires the chess game, the Stockfish engine, the updater and
+// Package server wires the chess game, the engine manager, the updaters and
 // the embedded browser UI into a localhost-only HTTP application.
 package server
 
@@ -35,18 +35,33 @@ type Options struct {
 	Logger  *log.Logger
 }
 
+// engineSlot is one catalogue engine's on-disk layout and updater.
+type engineSlot struct {
+	def     updater.EngineDef
+	layout  updater.Layout
+	updater *updater.Updater
+}
+
 // Server is the local chess application.
 type Server struct {
 	dirs      system.Dirs
 	baseCtx   context.Context
 	log       *log.Logger
-	layout    updater.Layout
 	token     string
 	indexHTML string
 
-	game    *Game
-	engine  *engine.Manager
-	updater *updater.Updater
+	game   *Game
+	engine *engine.Manager
+	slots  map[string]*engineSlot
+
+	// engineMu guards the selection state below. selectedID is the
+	// engine chosen for the next new game; activeID is the engine
+	// playing the current game. They differ only between a selection
+	// change (or an active-engine update) and the next new game.
+	engineMu       sync.Mutex
+	selectedID     string
+	activeID       string
+	pendingRestart bool
 
 	listener net.Listener
 	mux      *http.ServeMux
@@ -76,27 +91,55 @@ func New(opts Options) (*Server, error) {
 	}
 
 	mem := system.ReadMemoryInfo()
-	layout := updater.Layout{Dirs: opts.Dirs}
-	binary, _, _ := layout.Installed()
+	slots := make(map[string]*engineSlot, len(updater.Catalogue))
+	for _, def := range updater.Catalogue {
+		layout := updater.Layout{Dirs: opts.Dirs, EngineID: def.ID, BinaryName: def.BinaryName}
+		slots[def.ID] = &engineSlot{
+			def:     def,
+			layout:  layout,
+			updater: updater.New(def, layout, &http.Client{}),
+		}
+	}
+	selectedID := loadPreferences(opts.Dirs).EngineID
+	activeID, binary := "", ""
+	if slot := slots[selectedID]; slot != nil {
+		binary, _, _ = slot.layout.Installed()
+		if binary != "" {
+			activeID = selectedID
+		}
+	}
+	if activeID == "" {
+		for _, def := range updater.Catalogue {
+			if bin, _, ok := slots[def.ID].layout.Installed(); ok {
+				activeID, binary = def.ID, bin
+				break
+			}
+		}
+	}
 	eng := engine.New(
 		binary,
 		system.ThreadsFor(system.LogicalCPUs()),
 		system.HashMBFor(mem.TotalMB, mem.AvailableMB),
 	)
-	up := updater.New(layout, &http.Client{})
 
 	s := &Server{
-		dirs:      opts.Dirs,
-		baseCtx:   opts.BaseCtx,
-		log:       opts.Logger,
-		layout:    layout,
-		token:     token,
-		indexHTML: string(indexHTML),
-		game:      NewGame(chess.White),
-		engine:    eng,
-		updater:   up,
+		dirs:       opts.Dirs,
+		baseCtx:    opts.BaseCtx,
+		log:        opts.Logger,
+		token:      token,
+		indexHTML:  string(indexHTML),
+		game:       NewGame(chess.White),
+		engine:     eng,
+		slots:      slots,
+		selectedID: selectedID,
+		activeID:   activeID,
 	}
-	up.SetOnInstalled(s.onEngineInstalled)
+	for _, slot := range slots {
+		slot.updater.SetOnInstalled(s.onEngineInstalled)
+	}
+	if slot := slots[activeID]; slot != nil {
+		s.game.SetOpponentName(slot.def.Name)
+	}
 	s.mux = s.routes()
 
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", opts.Port))
@@ -163,6 +206,7 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("POST /api/game/new", s.handleNewGame)
 	mux.HandleFunc("POST /api/game/move", s.handleMove)
 	mux.HandleFunc("POST /api/engine/update", s.handleUpdate)
+	mux.HandleFunc("POST /api/engine/select", s.handleEngineSelect)
 	return mux
 }
 

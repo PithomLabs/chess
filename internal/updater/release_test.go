@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/PithomLabs/chess/internal/system"
 )
 
 func TestAssetNameMapping(t *testing.T) {
@@ -14,13 +16,14 @@ func TestAssetNameMapping(t *testing.T) {
 		"arm64":   "stockfish-linux-arm64-universal.tar.gz",
 		"riscv64": "stockfish-linux-riscv64-universal.tar.gz",
 	}
+	sf := mustDef(t, "stockfish")
 	for goarch, want := range cases {
-		got, err := AssetName(goarch)
+		got, err := sf.AssetName(goarch, system.CPUFeatures{})
 		if err != nil || got != want {
 			t.Errorf("AssetName(%q) = %q, %v; want %q", goarch, got, err, want)
 		}
 	}
-	if _, err := AssetName("386"); err == nil {
+	if _, err := sf.AssetName("386", system.CPUFeatures{}); err == nil {
 		t.Error("386 should be unsupported")
 	}
 }
@@ -30,14 +33,15 @@ func TestAssetFor(t *testing.T) {
 		{Name: "stockfish-windows-x86-64.zip"},
 		{Name: "stockfish-linux-x86-64-universal.tar.gz", BrowserDownloadURL: "https://example.test/dl"},
 	}}
-	a, err := rel.AssetFor("amd64")
+	sf := mustDef(t, "stockfish")
+	a, err := rel.AssetForEngine(sf, "amd64", system.CPUFeatures{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if a.BrowserDownloadURL != "https://example.test/dl" {
 		t.Errorf("wrong asset: %+v", a)
 	}
-	if _, err := rel.AssetFor("arm64"); err == nil {
+	if _, err := rel.AssetForEngine(sf, "arm64", system.CPUFeatures{}); err == nil {
 		t.Error("missing arm64 asset should be an error")
 	}
 }

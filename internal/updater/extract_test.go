@@ -65,7 +65,7 @@ func TestExtractStockfish(t *testing.T) {
 		tarEntry{name: "stockfish/stockfish-linux-x86-64-universal", body: body},
 	)
 	dest := t.TempDir()
-	out, err := ExtractStockfish(writeArchive(t, data), dest)
+	out, err := ExtractTarBinary(writeArchive(t, data), dest, "stockfish")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +96,7 @@ func TestExtractStockfishRejectsUnsafeEntries(t *testing.T) {
 	for name, entries := range cases {
 		t.Run(name, func(t *testing.T) {
 			dest := t.TempDir()
-			if _, err := ExtractStockfish(writeArchive(t, writeTarGz(t, entries...)), dest); err == nil {
+			if _, err := ExtractTarBinary(writeArchive(t, writeTarGz(t, entries...)), dest, "stockfish"); err == nil {
 				t.Fatal("unsafe archive accepted")
 			}
 			if _, err := os.Stat(filepath.Join(filepath.Dir(dest), "evil")); err == nil {
@@ -108,7 +108,7 @@ func TestExtractStockfishRejectsUnsafeEntries(t *testing.T) {
 
 func TestExtractStockfishMissingBinary(t *testing.T) {
 	data := writeTarGz(t, tarEntry{name: "stockfish/README.md", body: "docs"})
-	if _, err := ExtractStockfish(writeArchive(t, data), t.TempDir()); err == nil {
+	if _, err := ExtractTarBinary(writeArchive(t, data), t.TempDir(), "stockfish"); err == nil {
 		t.Fatal("archive without a Stockfish binary should fail")
 	}
 }

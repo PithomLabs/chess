@@ -1,5 +1,5 @@
 // Command simple-chess runs a local chess application where a human plays
-// against the Stockfish engine in the browser.
+// against a UCI chess engine (Stockfish or Reckless) in the browser.
 package main
 
 import (

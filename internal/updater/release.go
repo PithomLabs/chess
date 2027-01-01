@@ -11,15 +11,14 @@ import (
 	"time"
 )
 
-// DefaultReleaseURL is the authoritative source for the latest stable
-// Stockfish release. The version is never hardcoded.
-const DefaultReleaseURL = "https://api.github.com/repos/official-stockfish/Stockfish/releases/latest"
-
 // Asset is one downloadable file of a release.
 type Asset struct {
 	Name               string `json:"name"`
 	BrowserDownloadURL string `json:"browser_download_url"`
 	Size               int64  `json:"size"`
+	// Digest is the GitHub-reported content digest, e.g.
+	// "sha256:<hex>", when the API provides one.
+	Digest string `json:"digest,omitempty"`
 }
 
 // Release is the subset of the GitHub release payload we rely on.
@@ -29,20 +28,6 @@ type Release struct {
 	Prerelease bool    `json:"prerelease"`
 	Draft      bool    `json:"draft"`
 	Assets     []Asset `json:"assets"`
-}
-
-// AssetName maps a Go architecture to the official Stockfish Linux asset.
-func AssetName(goarch string) (string, error) {
-	switch goarch {
-	case "amd64":
-		return "stockfish-linux-x86-64-universal.tar.gz", nil
-	case "arm64":
-		return "stockfish-linux-arm64-universal.tar.gz", nil
-	case "riscv64":
-		return "stockfish-linux-riscv64-universal.tar.gz", nil
-	default:
-		return "", fmt.Errorf("unsupported architecture %q: no official Stockfish Linux binary", goarch)
-	}
 }
 
 // FetchLatestRelease queries the release API. Development snapshots and
@@ -58,37 +43,23 @@ func FetchLatestRelease(ctx context.Context, client *http.Client, url string) (*
 	req.Header.Set("Accept", "application/vnd.github+json")
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("check latest Stockfish release: %w", err)
+		return nil, fmt.Errorf("check latest release: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("check latest Stockfish release: HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("check latest release: HTTP %d", resp.StatusCode)
 	}
 	var rel Release
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&rel); err != nil {
 		return nil, fmt.Errorf("decode release information: %w", err)
 	}
 	if rel.Draft || rel.Prerelease {
-		return nil, fmt.Errorf("latest Stockfish release %q is a prerelease; only stable releases are installed", rel.TagName)
+		return nil, fmt.Errorf("latest release %q is a prerelease; only stable releases are installed", rel.TagName)
 	}
 	if rel.TagName == "" {
-		return nil, fmt.Errorf("latest Stockfish release has no version tag")
+		return nil, fmt.Errorf("latest release has no version tag")
 	}
 	return &rel, nil
-}
-
-// AssetFor returns the Linux asset matching the given Go architecture.
-func (r *Release) AssetFor(goarch string) (Asset, error) {
-	want, err := AssetName(goarch)
-	if err != nil {
-		return Asset{}, err
-	}
-	for _, a := range r.Assets {
-		if a.Name == want {
-			return a, nil
-		}
-	}
-	return Asset{}, fmt.Errorf("Stockfish release %s does not provide %s", r.TagName, want)
 }
 
 // ChecksumAsset looks for an optional published checksum file next to the
@@ -102,6 +73,20 @@ func (r *Release) ChecksumAsset(archiveName string) (Asset, bool) {
 		}
 	}
 	return Asset{}, false
+}
+
+// AssetDigestHex returns the hex SHA-256 from the asset's GitHub digest
+// field ("sha256:<hex>"), when present and well-formed.
+func (a Asset) DigestHex() (string, bool) {
+	hexpart, ok := strings.CutPrefix(a.Digest, "sha256:")
+	if !ok {
+		return "", false
+	}
+	v, err := ParseChecksum(hexpart)
+	if err != nil {
+		return "", false
+	}
+	return v, true
 }
 
 // DefaultArch is the architecture used for asset selection.

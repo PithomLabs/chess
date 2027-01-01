@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/PithomLabs/chess/internal/system"
 )
 
 // maxArchiveSize bounds the downloaded release archive.
@@ -28,31 +30,40 @@ type Status struct {
 	Version string `json:"version,omitempty"`
 }
 
-// Updater downloads, validates and installs official Stockfish releases.
+// Updater downloads, validates and installs official releases of one
+// catalogue engine.
 type Updater struct {
+	def        EngineDef
 	layout     Layout
 	client     *http.Client
 	releaseURL string
 	goarch     string
+	cpu        system.CPUFeatures
 
 	mu          sync.Mutex
 	status      Status
 	running     bool
-	onInstalled func(tag string)
+	onInstalled func(engineID, tag string)
 }
 
-// New creates an updater. The release URL and architecture are injectable for
-// tests through SetReleaseURL and SetArch.
-func New(layout Layout, client *http.Client) *Updater {
+// New creates an updater for def. An empty def falls back to Stockfish.
+// The release URL, architecture, and CPU features are injectable for
+// tests through the Set* methods.
+func New(def EngineDef, layout Layout, client *http.Client) *Updater {
+	if def.ID == "" {
+		def, _ = EngineByID("stockfish")
+	}
 	if client == nil {
 		client = &http.Client{}
 	}
 	return &Updater{
+		def:        def,
 		layout:     layout,
 		client:     client,
-		releaseURL: DefaultReleaseURL,
+		releaseURL: def.ReleaseURL,
 		goarch:     DefaultArch,
-		status:     Status{Stage: "idle", Message: "Stockfish update is idle."},
+		cpu:        system.ReadCPUFeatures(),
+		status:     Status{Stage: "idle", Message: def.Name + " update is idle."},
 	}
 }
 
@@ -62,8 +73,25 @@ func (u *Updater) SetReleaseURL(url string) { u.releaseURL = url }
 // SetArch overrides the architecture used for asset selection (tests).
 func (u *Updater) SetArch(goarch string) { u.goarch = goarch }
 
+// SetCPUFeatures overrides the detected CPU features (tests).
+func (u *Updater) SetCPUFeatures(cpu system.CPUFeatures) { u.cpu = cpu }
+
 // SetOnInstalled registers a callback invoked after a successful activation.
-func (u *Updater) SetOnInstalled(fn func(tag string)) { u.onInstalled = fn }
+func (u *Updater) SetOnInstalled(fn func(engineID, tag string)) { u.onInstalled = fn }
+
+// CachedAssetSize returns the download size from the cached release
+// metadata, when available, for display before downloading.
+func (u *Updater) CachedAssetSize() (int64, bool) {
+	rel, err := u.loadReleaseCache()
+	if err != nil {
+		return 0, false
+	}
+	a, err := rel.AssetForEngine(u.def, u.goarch, u.cpu)
+	if err != nil {
+		return 0, false
+	}
+	return a.Size, true
+}
 
 // Layout exposes the install layout.
 func (u *Updater) Layout() Layout { return u.layout }
@@ -84,7 +112,7 @@ func (u *Updater) Start(ctx context.Context) bool {
 		return false
 	}
 	u.running = true
-	u.status = Status{Running: true, Stage: "resolving", Message: "Checking the latest Stockfish release…"}
+	u.status = Status{Running: true, Stage: "resolving", Message: "Checking the latest " + u.def.Name + " release…"}
 	u.mu.Unlock()
 	go u.run(ctx)
 	return true
@@ -107,7 +135,7 @@ func (u *Updater) run(ctx context.Context) {
 }
 
 func (u *Updater) runStages(ctx context.Context) error {
-	u.setStage("resolving", 0, "Checking the latest Stockfish release…")
+	u.setStage("resolving", 0, "Checking the latest "+u.def.Name+" release…")
 	rel, cached, err := u.discover(ctx)
 	if err != nil {
 		return err
@@ -119,24 +147,24 @@ func (u *Updater) runStages(ctx context.Context) error {
 	if err := validTag(tag); err != nil {
 		return err
 	}
-	asset, err := rel.AssetFor(u.goarch)
+	asset, err := rel.AssetForEngine(u.def, u.goarch, u.cpu)
 	if err != nil {
 		return err
 	}
 
 	if cur, _ := u.layout.CurrentVersion(); cur == tag {
 		if _, _, ok := u.layout.Installed(); ok {
-			u.setStage("restarting", 98, "Stockfish "+tag+" is already installed.")
+			u.setStage("restarting", 98, u.def.Name+" "+tag+" is already installed.")
 			if u.onInstalled != nil {
-				u.onInstalled(tag)
+				u.onInstalled(u.def.ID, tag)
 			}
-			u.setStage("done", 100, "Stockfish "+tag+" is ready.")
+			u.setStage("done", 100, u.def.Name+" "+tag+" is ready.")
 			return nil
 		}
 	}
 
 	tmpDir := u.layout.Dirs.Tmp
-	archive, err := os.CreateTemp(tmpDir, "stockfish-*.tar.gz")
+	archive, err := os.CreateTemp(tmpDir, u.def.ID+"-download-*")
 	if err != nil {
 		return fmt.Errorf("prepare download: %w", err)
 	}
@@ -153,50 +181,59 @@ func (u *Updater) runStages(ctx context.Context) error {
 		return err
 	}
 	if n == 0 {
-		return errors.New("downloaded Stockfish archive is empty")
+		return errors.New("downloaded file is empty")
 	}
 
-	if sumAsset, ok := rel.ChecksumAsset(asset.Name); ok {
+	got := hex.EncodeToString(digest.Sum(nil))
+	if want, ok := asset.DigestHex(); ok {
+		if got != want {
+			return errors.New("checksum mismatch for the downloaded " + u.def.Name + " file")
+		}
+	} else if sumAsset, ok := rel.ChecksumAsset(asset.Name); ok {
 		want, err := u.fetchChecksum(ctx, sumAsset.BrowserDownloadURL)
 		if err != nil {
 			return err
 		}
-		got := hex.EncodeToString(digest.Sum(nil))
 		if got != want {
-			return errors.New("checksum mismatch for the downloaded Stockfish archive")
+			return errors.New("checksum mismatch for the downloaded " + u.def.Name + " file")
 		}
 	}
 
-	u.setStage("extracting", 88, "Extracting Stockfish…")
+	u.setStage("extracting", 88, "Extracting "+u.def.Name+"…")
 	extractDir, err := os.MkdirTemp(tmpDir, "engine-extract-*")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(extractDir)
-	binary, err := ExtractStockfish(archivePath, extractDir)
+	var binary string
+	if u.def.Kind == AssetRawBinary {
+		binary, err = ExtractRawBinary(archivePath, extractDir, u.def.BinaryName)
+	} else {
+		binary, err = ExtractTarBinary(archivePath, extractDir, u.def.BinaryName)
+	}
 	if err != nil {
 		return err
 	}
 
-	u.setStage("validating", 92, "Testing the downloaded Stockfish…")
-	engineName, err := ValidateUCI(ctx, binary)
+	u.setStage("validating", 92, "Testing the downloaded "+u.def.Name+"…")
+	engineName, err := ValidateUCI(ctx, binary, u.def.Name)
 	if err != nil {
-		return fmt.Errorf("downloaded Stockfish failed validation: %w", err)
+		return fmt.Errorf("downloaded %s failed validation: %w", u.def.Name, err)
 	}
 
 	u.setStage("installing", 96, "Installing "+engineName+"…")
 	if _, err := u.layout.InstallBinary(binary, tag); err != nil {
-		return fmt.Errorf("install Stockfish: %w", err)
+		return fmt.Errorf("install %s: %w", u.def.Name, err)
 	}
 	if err := u.layout.SetCurrentVersion(tag); err != nil {
-		return fmt.Errorf("activate Stockfish %s: %w", tag, err)
+		return fmt.Errorf("activate %s %s: %w", u.def.Name, tag, err)
 	}
 
-	u.setStage("restarting", 98, "Starting Stockfish…")
+	u.setStage("restarting", 98, "Starting "+u.def.Name+"…")
 	if u.onInstalled != nil {
-		u.onInstalled(tag)
+		u.onInstalled(u.def.ID, tag)
 	}
-	u.setStage("done", 100, "Stockfish "+tag+" installed and ready.")
+	u.setStage("done", 100, u.def.Name+" "+tag+" installed and ready.")
 	return nil
 }
 
@@ -229,26 +266,26 @@ func (u *Updater) download(ctx context.Context, url string, w io.Writer, expecte
 	req.Header.Set("User-Agent", "simple-chess/1.0")
 	resp, err := u.client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("download Stockfish: %w", err)
+		return 0, fmt.Errorf("download %s: %w", u.def.Name, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("download Stockfish: HTTP %d", resp.StatusCode)
+		return 0, fmt.Errorf("download %s: HTTP %d", u.def.Name, resp.StatusCode)
 	}
 	total := expected
 	if resp.ContentLength > 0 {
 		total = resp.ContentLength
 	}
 	if total > maxArchiveSize {
-		return 0, fmt.Errorf("Stockfish archive is unexpectedly large (%d bytes)", total)
+		return 0, fmt.Errorf("%s download is unexpectedly large (%d bytes)", u.def.Name, total)
 	}
 	pw := &progressWriter{w: w, total: total, u: u}
 	n, err := io.Copy(pw, io.LimitReader(resp.Body, maxArchiveSize+1))
 	if err != nil {
-		return n, fmt.Errorf("download Stockfish: %w", err)
+		return n, fmt.Errorf("download %s: %w", u.def.Name, err)
 	}
 	if n > maxArchiveSize {
-		return n, errors.New("Stockfish archive exceeds the size limit")
+		return n, errors.New("download exceeds the size limit")
 	}
 	return n, nil
 }
@@ -269,9 +306,9 @@ func (p *progressWriter) Write(b []byte) (int, error) {
 	}
 	var msg string
 	if p.total > 0 {
-		msg = fmt.Sprintf("Downloading Stockfish… %s / %s", humanBytes(p.done), humanBytes(p.total))
+		msg = fmt.Sprintf("Downloading %s… %s / %s", p.u.def.Name, humanBytes(p.done), humanBytes(p.total))
 	} else {
-		msg = fmt.Sprintf("Downloading Stockfish… %s", humanBytes(p.done))
+		msg = fmt.Sprintf("Downloading %s… %s", p.u.def.Name, humanBytes(p.done))
 	}
 	p.u.mu.Lock()
 	p.u.status.Percent = percent
@@ -317,7 +354,7 @@ func (u *Updater) fetchChecksum(ctx context.Context, url string) (string, error)
 }
 
 func (u *Updater) cachePath() string {
-	return filepath.Join(u.layout.Dirs.Config, "stockfish-release.json")
+	return filepath.Join(u.layout.Dirs.Config, u.def.ID+"-release.json")
 }
 
 func (u *Updater) saveReleaseCache(rel *Release) {

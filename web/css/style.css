@@ -235,6 +235,9 @@ select {
 .progress-bar { height: 100%; width: 0%; background: var(--accent); transition: width 0.2s; }
 
 .hint { font-size: 12px; color: var(--muted); min-height: 15px; }
+.hint a { color: var(--accent); }
+
+select:disabled { opacity: 0.5; }
 
 .error {
   background: rgba(224, 96, 96, 0.12);

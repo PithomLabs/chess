@@ -11,14 +11,31 @@ import (
 	"github.com/PithomLabs/chess/internal/system"
 )
 
-// Layout describes where Stockfish installations live.
+// Layout describes where one engine's installations live. The zero
+// EngineID/BinaryName keeps the historical Stockfish layout.
 type Layout struct {
-	Dirs system.Dirs
+	Dirs       system.Dirs
+	EngineID   string // engines/<EngineID>; default "stockfish"
+	BinaryName string // executable filename; default "stockfish"
 }
 
-// EnginesRoot is the directory containing all Stockfish versions.
+func (l Layout) engineID() string {
+	if l.EngineID == "" {
+		return "stockfish"
+	}
+	return l.EngineID
+}
+
+func (l Layout) binaryName() string {
+	if l.BinaryName == "" {
+		return "stockfish"
+	}
+	return l.BinaryName
+}
+
+// EnginesRoot is the directory containing all versions of this engine.
 func (l Layout) EnginesRoot() string {
-	return filepath.Join(l.Dirs.Engines, "stockfish")
+	return filepath.Join(l.Dirs.Engines, l.engineID())
 }
 
 // VersionDir is the installation directory for one release tag.
@@ -28,7 +45,7 @@ func (l Layout) VersionDir(tag string) string {
 
 // BinaryPath is the executable for one release tag.
 func (l Layout) BinaryPath(tag string) string {
-	return filepath.Join(l.VersionDir(tag), "stockfish")
+	return filepath.Join(l.VersionDir(tag), l.binaryName())
 }
 
 func (l Layout) currentFile() string {
