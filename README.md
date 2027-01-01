@@ -17,6 +17,8 @@ detected hardware.
 - Board flipping, click-to-move and drag-and-drop, legal move highlighting.
 - One executable with the UI embedded; no database, no external services.
 
+![Simple Chess — playing against Stockfish (left) and Reckless (right)](chess.png)
+
 ## Requirements
 
 - Linux (developed and verified on Linux Mint).
