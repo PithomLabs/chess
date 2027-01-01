@@ -116,6 +116,20 @@ func New(opts Options) (*Server, error) {
 			}
 		}
 	}
+	// A persisted game resumes against its original opponent, even if
+	// the selection has since changed (selection normally applies only
+	// at new-game boundaries, and a restore is not one).
+	saved, savedFound, savedErr := loadSavedGame(opts.Dirs)
+	if savedErr != nil {
+		opts.Logger.Printf("saved game ignored: %v", savedErr)
+	}
+	if savedFound && saved.EngineID != "" {
+		if slot := slots[saved.EngineID]; slot != nil {
+			if bin, _, ok := slot.layout.Installed(); ok {
+				activeID, binary = saved.EngineID, bin
+			}
+		}
+	}
 	eng := engine.New(
 		binary,
 		system.ThreadsFor(system.LogicalCPUs()),
@@ -139,6 +153,16 @@ func New(opts Options) (*Server, error) {
 	}
 	if slot := slots[activeID]; slot != nil {
 		s.game.SetOpponentName(slot.def.Name)
+	}
+	if savedFound {
+		color := chess.White
+		if saved.PlayerColor == "b" {
+			color = chess.Black
+		}
+		if err := s.game.Restore(color, saved.Moves); err != nil {
+			opts.Logger.Printf("restore saved game failed, starting fresh: %v", err)
+			s.game.NewGame(chess.White)
+		}
 	}
 	s.mux = s.routes()
 

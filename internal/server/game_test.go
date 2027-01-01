@@ -7,13 +7,86 @@ import (
 	"github.com/corentings/chess/v2"
 )
 
+const startFENForTest = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+
+func TestStatusExposesMoveHistory(t *testing.T) {
+	g := NewGame(chess.White)
+	if got := g.Status().Moves; len(got) != 0 {
+		t.Fatalf("fresh game moves = %v, want empty", got)
+	}
+	if err := g.HumanMove("e2", "e4", ""); err != nil {
+		t.Fatal(err)
+	}
+	_, gen, seq, ok := g.BeginEngineSearch()
+	if !ok {
+		t.Fatal("engine should search")
+	}
+	if err := g.EndEngineSearch(gen, seq, "e7e5"); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.HumanMove("g1", "f3", ""); err != nil {
+		t.Fatal(err)
+	}
+	got := g.Status().Moves
+	want := []string{"e2e4", "e7e5", "g1f3"}
+	if len(got) != len(want) {
+		t.Fatalf("moves = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("moves[%d] = %q, want %q (all: %v)", i, got[i], want[i], got)
+		}
+	}
+	// Returned slice must be a copy, not the game's internal history.
+	got[0] = "a2a3"
+	if again := g.Status().Moves; again[0] != "e2e4" {
+		t.Errorf("status history aliased internal state: %v", again)
+	}
+}
+
+func TestBeginEngineSearchIncludesMoveHistory(t *testing.T) {
+	g := NewGame(chess.White)
+	if err := g.HumanMove("e2", "e4", ""); err != nil {
+		t.Fatal(err)
+	}
+	pos, gen, seq, ok := g.BeginEngineSearch()
+	if !ok {
+		t.Fatal("engine should search")
+	}
+	// The moves must be replayable from the position they are appended
+	// to: the origin FEN, not the current FEN (which already reflects
+	// e2e4). Appending history to the current FEN makes strict engines
+	// (Stockfish) exit with a critical illegal-move error.
+	if !strings.HasPrefix(pos, startFENForTest) {
+		t.Errorf("position = %q, want origin FEN prefix %q", pos, startFENForTest)
+	}
+	if !strings.HasSuffix(pos, " moves e2e4") {
+		t.Errorf("position = %q, want suffix ' moves e2e4'", pos)
+	}
+	if err := g.EndEngineSearch(gen, seq, "e7e5"); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.HumanMove("g1", "f3", ""); err != nil {
+		t.Fatal(err)
+	}
+	pos, _, _, ok = g.BeginEngineSearch()
+	if !ok {
+		t.Fatal("engine should search again")
+	}
+	if !strings.HasSuffix(pos, " moves e2e4 e7e5 g1f3") {
+		t.Errorf("position = %q, want full move history", pos)
+	}
+}
+
 func mustGameFromFEN(t *testing.T, fen string, color chess.Color) *Game {
 	t.Helper()
 	opt, err := chess.FEN(fen)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &Game{g: chess.NewGame(opt), playerColor: color}
+	g := &Game{g: chess.NewGame(opt), playerColor: color}
+	g.startFEN = g.g.FEN()
+	return g
 }
 
 func TestHumanMoveRejectsIllegalAndOutOfTurn(t *testing.T) {

@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/corentings/chess/v2"
@@ -10,18 +11,19 @@ import (
 
 // GameStatus is the JSON view of the chess game.
 type GameStatus struct {
-	FEN            string `json:"fen"`
-	Turn           string `json:"turn"`        // "w" or "b"
-	PlayerColor    string `json:"playerColor"` // human side
-	InCheck        bool   `json:"inCheck"`
-	GameOver       bool   `json:"gameOver"`
-	Outcome        string `json:"outcome,omitempty"`
-	Method         string `json:"method,omitempty"`
-	ResultText     string `json:"resultText,omitempty"`
-	Generation     uint64 `json:"generation"`
-	EngineThinking bool   `json:"engineThinking"`
-	LastMove       string `json:"lastMove,omitempty"`
-	MoveCount      int    `json:"moveCount"`
+	FEN            string   `json:"fen"`
+	Turn           string   `json:"turn"`        // "w" or "b"
+	PlayerColor    string   `json:"playerColor"` // human side
+	InCheck        bool     `json:"inCheck"`
+	GameOver       bool     `json:"gameOver"`
+	Outcome        string   `json:"outcome,omitempty"`
+	Method         string   `json:"method,omitempty"`
+	ResultText     string   `json:"resultText,omitempty"`
+	Generation     uint64   `json:"generation"`
+	EngineThinking bool     `json:"engineThinking"`
+	LastMove       string   `json:"lastMove,omitempty"`
+	MoveCount      int      `json:"moveCount"`
+	Moves          []string `json:"moves"` // played UCI moves, in order
 }
 
 // Game is the authoritative chess game. All mutation is serialized and every
@@ -36,11 +38,21 @@ type Game struct {
 	engineThinking bool
 	lastMove       string
 	opponentName   string
+	book           []string
+	bookActive     bool
+	history        []string // played UCI moves, in order
+	startFEN       string   // origin position the history replays from
 }
+
+// standardStartFEN is the FEN every server game begins from. Engine
+// searches replay the move history from this origin (see
+// BeginEngineSearch).
+const standardStartFEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 
 // NewGame creates a fresh game where the human plays the given color.
 func NewGame(playerColor chess.Color) *Game {
-	return &Game{g: chess.NewGame(), playerColor: playerColor, opponentName: "Stockfish"}
+	book := pickOpening()
+	return &Game{g: chess.NewGame(), playerColor: playerColor, opponentName: "Stockfish", book: book, bookActive: len(book) > 0, startFEN: standardStartFEN}
 }
 
 // SetOpponentName sets the display name used in result and status text.
@@ -88,6 +100,8 @@ func (g *Game) statusLocked() GameStatus {
 	if moves := g.g.Moves(); len(moves) > 0 {
 		st.InCheck = moves[len(moves)-1].HasTag(chess.Check)
 	}
+	st.Moves = make([]string, len(g.history))
+	copy(st.Moves, g.history)
 	if out := g.g.Outcome(); out != chess.NoOutcome {
 		st.GameOver = true
 		st.Outcome = string(out)
@@ -152,6 +166,7 @@ func (g *Game) resultTextLocked(out chess.Outcome, method chess.Method) string {
 func (g *Game) overLocked() bool { return g.g.Outcome() != chess.NoOutcome }
 
 // NewGame starts a fresh game, invalidating any running engine search.
+// A random opening-book line is selected for this game.
 func (g *Game) NewGame(playerColor chess.Color) GameStatus {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -161,7 +176,105 @@ func (g *Game) NewGame(playerColor chess.Color) GameStatus {
 	g.lastMove = ""
 	g.playerColor = playerColor
 	g.g = chess.NewGame()
+	g.history = nil
+	g.startFEN = standardStartFEN
+	g.book = pickOpening()
+	g.bookActive = len(g.book) > 0
 	return g.statusLocked()
+}
+
+// Restore resets the game and replays saved UCI moves into it, for
+// resuming a persisted game across a restart. Any illegal move aborts
+// the restore with the game left partially replayed; callers should
+// reset to a fresh game on error.
+func (g *Game) Restore(playerColor chess.Color, moves []string) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.generation++
+	g.searchSeq++
+	g.engineThinking = false
+	g.lastMove = ""
+	g.playerColor = playerColor
+	g.g = chess.NewGame()
+	g.history = nil
+	g.startFEN = standardStartFEN
+	g.book = pickOpening()
+	g.bookActive = len(g.book) > 0
+	for _, uci := range moves {
+		if err := g.applyLocked(uci); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// BookActive reports whether the game is still following its opening line.
+func (g *Game) BookActive() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.bookActive
+}
+
+// BookMove returns the next opening-book move when it is the engine's
+// turn and the game is still following the chosen line.
+func (g *Game) BookMove() (string, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.bookActive || g.overLocked() || g.g.Position().Turn() == g.playerColor {
+		return "", false
+	}
+	idx := len(g.g.Moves())
+	if idx >= len(g.book) {
+		return "", false
+	}
+	mv := g.book[idx]
+	if _, err := (chess.UCINotation{}).Decode(g.g.Position(), mv); err != nil {
+		g.bookActive = false
+		return "", false
+	}
+	return mv, true
+}
+
+// positionKey reduces a FEN to the fields that define repetition
+// identity: board, side to move, castling, and en passant. The halfmove
+// clock and fullmove number are ignored.
+func positionKey(fen string) string {
+	fields := strings.Fields(fen)
+	if len(fields) > 4 {
+		fields = fields[:4]
+	}
+	return strings.Join(fields, " ")
+}
+
+// CreatesThirdRepetition reports whether playing uci would make the
+// resulting position occur for the third time in this game.
+func (g *Game) CreatesThirdRepetition(uci string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	aux := chess.NewGame()
+	apply := func(u string) bool {
+		mv, err := (chess.UCINotation{}).Decode(aux.Position(), u)
+		if err != nil {
+			return false
+		}
+		return aux.Move(mv, nil) == nil
+	}
+	for _, h := range g.history {
+		if !apply(h) {
+			return false
+		}
+	}
+	if !apply(uci) {
+		return false
+	}
+	key := positionKey(aux.FEN())
+	count := 0
+	for _, p := range aux.Positions() {
+		if positionKey(p.String()) == key {
+			count++
+		}
+	}
+	return count >= 3
 }
 
 // HumanMove applies a move made by the human player.
@@ -181,6 +294,12 @@ func (g *Game) HumanMove(from, to, promotion string) error {
 }
 
 func (g *Game) applyLocked(uci string) error {
+	if g.bookActive {
+		idx := len(g.g.Moves())
+		if idx >= len(g.book) || uci != g.book[idx] {
+			g.bookActive = false
+		}
+	}
 	mv, err := chess.UCINotation{}.Decode(g.g.Position(), uci)
 	if err != nil {
 		return fmt.Errorf("illegal move %q", uci)
@@ -189,6 +308,7 @@ func (g *Game) applyLocked(uci string) error {
 		return fmt.Errorf("illegal move %q", uci)
 	}
 	g.lastMove = uci
+	g.history = append(g.history, uci)
 	return nil
 }
 
@@ -202,7 +322,16 @@ func (g *Game) BeginEngineSearch() (fen string, gen, seq uint64, ok bool) {
 	}
 	g.searchSeq++
 	g.engineThinking = true
-	return g.g.FEN(), g.generation, g.searchSeq, true
+	// Include the full move history so the engine can recognize
+	// repetitions inside its own search. UCI replays "moves" on top of
+	// the given FEN, so the FEN must be the game's origin position —
+	// appending history to the current FEN double-applies every move
+	// and strict engines (Stockfish) exit with a critical error.
+	pos := g.g.FEN()
+	if len(g.history) > 0 && g.startFEN != "" {
+		pos = g.startFEN + " moves " + strings.Join(g.history, " ")
+	}
+	return pos, g.generation, g.searchSeq, true
 }
 
 // EndEngineSearch applies the engine's reply if it still belongs to the

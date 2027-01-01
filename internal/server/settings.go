@@ -44,32 +44,7 @@ func loadPreferences(dirs system.Dirs) preferences {
 
 // savePreferences atomically replaces settings.json.
 func savePreferences(dirs system.Dirs, p preferences) error {
-	data, err := json.Marshal(p)
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-	tmp, err := os.CreateTemp(dirs.Config, ".settings-*")
-	if err != nil {
-		return err
-	}
-	name := tmp.Name()
-	defer os.Remove(name)
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Chmod(name, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(name, preferencesPath(dirs))
+	return writeJSONAtomic(preferencesPath(dirs), p)
 }
 
 var errUnknownEngine = errors.New("unknown engine")

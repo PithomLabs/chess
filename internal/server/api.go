@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"regexp"
 	"strings"
@@ -121,6 +122,7 @@ func (s *Server) handleNewGame(w http.ResponseWriter, r *http.Request) {
 	s.activateSelectedEngine()
 	s.game.NewGame(color)
 	s.maybeEngineMove()
+	s.persistCurrentGame()
 	writeJSON(w, http.StatusOK, s.status())
 }
 
@@ -149,6 +151,7 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.maybeEngineMove()
+	s.persistCurrentGame()
 	writeJSON(w, http.StatusOK, s.status())
 }
 
@@ -196,6 +199,66 @@ func (s *Server) handleEngineSelect(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.status())
 }
 
+// openingPlies bounds the randomized opening phase: book moves while
+// the game follows its line, then MultiPV picks within a 50cp margin
+// until this many plies have been played, then normal best-move search.
+// The same margin bounds repetition-avoidance substitutions at any phase.
+const (
+	openingPlies   = 12
+	engineMarginCP = 50.0
+)
+
+// pickEngineMove chooses the move to play from the engine's candidates.
+// During the opening it picks uniformly among in-margin fresh moves;
+// afterwards it keeps the best move unless that move would create a
+// third repetition, in which case it takes the best fresh in-margin
+// move. createsThird may be nil (treated as never repeating).
+func pickEngineMove(best string, cands []engine.ScoredMove, opening bool, createsThird func(string) bool, pick func(int) int) string {
+	if len(cands) == 0 {
+		return best
+	}
+	if createsThird == nil {
+		createsThird = func(string) bool { return false }
+	}
+	bestScore := cands[0].Score
+	for _, c := range cands[1:] {
+		if c.Score > bestScore {
+			bestScore = c.Score
+		}
+	}
+	var qual, fresh []engine.ScoredMove
+	for _, c := range cands {
+		if c.Score >= bestScore-engineMarginCP {
+			qual = append(qual, c)
+			if !createsThird(c.Move) {
+				fresh = append(fresh, c)
+			}
+		}
+	}
+	if opening {
+		pool := fresh
+		if len(pool) == 0 {
+			pool = qual
+		}
+		if len(pool) == 0 || pick == nil {
+			return best
+		}
+		i := pick(len(pool))
+		i = ((i % len(pool)) + len(pool)) % len(pool)
+		return pool[i].Move
+	}
+	if createsThird(best) && len(fresh) > 0 {
+		choice := fresh[0]
+		for _, c := range fresh[1:] {
+			if c.Score > choice.Score {
+				choice = c
+			}
+		}
+		return choice.Move
+	}
+	return best
+}
+
 // maybeEngineMove starts an asynchronous engine search when it is the
 // engine's turn. HTTP handlers never block on the search.
 func (s *Server) maybeEngineMove() {
@@ -203,6 +266,18 @@ func (s *Server) maybeEngineMove() {
 	if !ok {
 		return
 	}
+	if s.engine.Binary() != "" {
+		if move, booked := s.game.BookMove(); booked {
+			if err := s.game.EndEngineSearch(gen, seq, move); err != nil {
+				s.log.Printf("book move discarded: %v", err)
+			} else {
+				s.persistCurrentGame()
+			}
+			return
+		}
+	}
+	opening := s.game.Status().MoveCount < openingPlies
+
 	ctx, cancel := context.WithCancel(s.baseCtx)
 	s.searchMu.Lock()
 	if s.searchCancel != nil {
@@ -213,7 +288,7 @@ func (s *Server) maybeEngineMove() {
 
 	go func() {
 		defer cancel()
-		best, err := s.engine.Search(ctx, fen, s.engine.MoveTime())
+		best, cands, err := s.engine.SearchCandidates(ctx, fen, s.engine.MoveTime(), 5)
 		if err != nil {
 			s.game.FailEngineSearch(gen, seq)
 			if ctx.Err() == nil {
@@ -221,8 +296,11 @@ func (s *Server) maybeEngineMove() {
 			}
 			return
 		}
-		if err := s.game.EndEngineSearch(gen, seq, best); err != nil {
+		choice := pickEngineMove(best, cands, opening, s.game.CreatesThirdRepetition, rand.IntN)
+		if err := s.game.EndEngineSearch(gen, seq, choice); err != nil {
 			s.log.Printf("engine reply discarded: %v", err)
+		} else {
+			s.persistCurrentGame()
 		}
 	}()
 }

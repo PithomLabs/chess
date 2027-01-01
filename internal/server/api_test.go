@@ -50,6 +50,9 @@ func newTestServer(t *testing.T) *Server {
 
 func newEngineBackedServer(t *testing.T) (*Server, *httptest.Server) {
 	t.Helper()
+	// Keep the opening book out of the shared fake-engine tests so their
+	// expected moves stay deterministic; opening tests opt in via setPicker.
+	pickOpening = func() []string { return nil }
 	s := newTestServer(t)
 	s.engine = engine.New(fakeEnginePath(t), 1, 16)
 	ts := httptest.NewServer(s.Handler())
