@@ -7,8 +7,34 @@ import (
 	"io"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 )
+
+// tailBuffer keeps only the last few KB of a candidate engine's stderr,
+// so fatal errors are surfaced instead of discarded.
+type tailBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+}
+
+const tailBufferLimit = 4096
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.buf = append(t.buf, p...)
+	if len(t.buf) > tailBufferLimit {
+		t.buf = append([]byte(nil), t.buf[len(t.buf)-tailBufferLimit:]...)
+	}
+	return len(p), nil
+}
+
+func (t *tailBuffer) tailText() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return strings.TrimSpace(string(t.buf))
+}
 
 // ValidateUCI runs the candidate binary, performs the UCI handshake and a
 // readiness check, and returns the engine identity. The engine's reported
@@ -27,9 +53,16 @@ func ValidateUCI(ctx context.Context, binary, expectedPrefix string) (string, er
 	if err != nil {
 		return "", err
 	}
-	cmd.Stderr = io.Discard
+	stderrBuf := &tailBuffer{}
+	cmd.Stderr = stderrBuf
+	fail := func(err error) (string, error) {
+		if tail := stderrBuf.tailText(); tail != "" {
+			return "", fmt.Errorf("%w (engine stderr: %s)", err, tail)
+		}
+		return "", err
+	}
 	if err := cmd.Start(); err != nil {
-		return "", fmt.Errorf("candidate engine does not run: %w", err)
+		return fail(fmt.Errorf("candidate engine does not run: %w", err))
 	}
 	defer func() {
 		_, _ = io.WriteString(stdin, "quit\n")
@@ -45,16 +78,16 @@ func ValidateUCI(ctx context.Context, binary, expectedPrefix string) (string, er
 	}
 
 	if err := send("uci"); err != nil {
-		return "", err
+		return fail(err)
 	}
 	var name string
 	deadline := time.Now().Add(20 * time.Second)
 	for {
 		if time.Now().After(deadline) {
-			return "", fmt.Errorf("engine did not answer the UCI handshake")
+			return fail(fmt.Errorf("engine did not answer the UCI handshake"))
 		}
 		if !sc.Scan() {
-			return "", fmt.Errorf("engine closed its output during the UCI handshake: %v", sc.Err())
+			return fail(fmt.Errorf("engine closed its output during the UCI handshake: %v", sc.Err()))
 		}
 		line := sc.Text()
 		if strings.HasPrefix(line, "id name ") {
@@ -65,14 +98,14 @@ func ValidateUCI(ctx context.Context, binary, expectedPrefix string) (string, er
 		}
 	}
 	if name == "" || !strings.HasPrefix(name, expectedPrefix) {
-		return "", fmt.Errorf("downloaded binary does not identify as %s (got %q)", expectedPrefix, name)
+		return fail(fmt.Errorf("downloaded binary does not identify as %s (got %q)", expectedPrefix, name))
 	}
 	if err := send("isready"); err != nil {
-		return "", err
+		return fail(err)
 	}
 	for {
 		if !sc.Scan() {
-			return "", fmt.Errorf("engine closed its output during the readiness check")
+			return fail(fmt.Errorf("engine closed its output during the readiness check"))
 		}
 		if sc.Text() == "readyok" {
 			break

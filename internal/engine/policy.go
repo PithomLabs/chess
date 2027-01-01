@@ -5,8 +5,34 @@ import (
 	"io"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
+
+// tailBuffer is a bounded writer keeping only the last few KB of engine
+// stderr, so a fatal engine error can be surfaced instead of discarded.
+type tailBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+}
+
+const tailBufferLimit = 4096
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.buf = append(t.buf, p...)
+	if len(t.buf) > tailBufferLimit {
+		t.buf = append([]byte(nil), t.buf[len(t.buf)-tailBufferLimit:]...)
+	}
+	return len(p), nil
+}
+
+func (t *tailBuffer) tailText() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return strings.TrimSpace(string(t.buf))
+}
 
 // MoveTimeForNPS maps measured engine speed (nodes per second) to a thinking
 // budget between 1 and 5 seconds: weaker hardware thinks briefly, stronger

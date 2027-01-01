@@ -28,18 +28,36 @@ while IFS= read -r line; do
       ;;
     position\ fen*)
       fen="${line#position fen }"
+      turn=$(echo "$fen" | cut -d' ' -f2)
+      case "$fen" in
+        *" moves "*)
+          moves="${fen#* moves }"
+          set -- $moves
+          if [ $(( $# % 2 )) -eq 1 ]; then
+            if [ "$turn" = "w" ]; then turn="b"; else turn="w"; fi
+          fi
+          ;;
+      esac
       ;;
     go*)
+      if [ -n "$FAKE_STDERR_CRASH" ]; then
+        echo "CRITICAL ERROR: boom" >&2
+        exit 3
+      fi
       if [ "$FAKE_CRASH" = "1" ]; then
         exit 3
       fi
       if [ -n "$FAKE_SLEEP" ]; then
         sleep "$FAKE_SLEEP"
       fi
+      if [ -n "$FAKE_MULTIPV" ]; then
+        echo "info depth 10 multipv 1 score cp 30 nodes 1000 pv e2e4 e7e5"
+        echo "info depth 10 multipv 2 score cp 10 nodes 1000 pv d2d4 d7d5"
+        echo "info depth 10 multipv 3 score cp -80 nodes 1000 pv c2c4 c7c5"
+      fi
       if [ -n "$FAKE_BESTMOVE" ]; then
         echo "bestmove $FAKE_BESTMOVE"
       else
-        turn=$(echo "$fen" | cut -d' ' -f2)
         if [ "$turn" = "w" ]; then
           echo "bestmove e2e4"
         else

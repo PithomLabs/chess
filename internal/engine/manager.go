@@ -181,7 +181,11 @@ func (m *Manager) startLocked(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("engine stdout: %w", err)
 	}
-	cmd.Stderr = io.Discard
+	// Capture stderr (bounded) instead of discarding it: fatal engine
+	// errors (e.g. Stockfish's CRITICAL ERROR) otherwise surface only
+	// as a bare "exit status 1".
+	stderrBuf := &tailBuffer{}
+	cmd.Stderr = stderrBuf
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start engine: %w", err)
 	}
@@ -218,6 +222,9 @@ func (m *Manager) startLocked(ctx context.Context) error {
 		m.cmd = nil
 		if err != nil {
 			m.lastErr = "engine process exited: " + err.Error()
+			if tail := stderrBuf.tailText(); tail != "" {
+				m.lastErr += ": " + tail
+			}
 		}
 		m.mu.Unlock()
 		close(waitCh)
@@ -360,8 +367,24 @@ func (m *Manager) calibrateLocked(ctx context.Context) {
 
 // Search asks the engine for the best move in the given FEN position,
 // waiting at most movetime. Cancelling ctx stops the search and discards
-// its result.
+// its result. The fen argument may carry a UCI " moves ..." suffix.
 func (m *Manager) Search(ctx context.Context, fen string, movetime time.Duration) (string, error) {
+	best, _, err := m.search(ctx, fen, movetime, 1)
+	return best, err
+}
+
+// SearchCandidates additionally collects up to lines MultiPV candidate
+// moves with their scores, ordered by MultiPV index. When the engine
+// reports no usable MultiPV lines (or does not advertise the option),
+// candidates is empty and best is the plain best move.
+func (m *Manager) SearchCandidates(ctx context.Context, fen string, movetime time.Duration, lines int) (string, []ScoredMove, error) {
+	if lines < 1 {
+		lines = 1
+	}
+	return m.search(ctx, fen, movetime, lines)
+}
+
+func (m *Manager) search(ctx context.Context, fen string, movetime time.Duration, multipv int) (string, []ScoredMove, error) {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 
@@ -370,34 +393,56 @@ func (m *Manager) Search(ctx context.Context, fen string, movetime time.Duration
 	m.mu.Unlock()
 	if !running {
 		if err := m.startLocked(ctx); err != nil {
-			return "", err
+			return "", nil, err
 		}
 	}
 	if movetime <= 0 {
 		movetime = MoveTimeForCPUs(LogicalCPUCount())
 	}
 
+	setMultiPV := func(n int) {
+		if multipv > 1 {
+			if _, ok := m.Options()["MultiPV"]; ok {
+				_ = m.send(fmt.Sprintf("setoption name MultiPV value %d", n))
+			}
+		}
+	}
+	if multipv > 1 {
+		setMultiPV(multipv)
+	}
+
 	if err := m.send("position fen " + fen); err != nil {
-		return "", err
+		setMultiPV(1)
+		return "", nil, err
 	}
 	if err := m.send(fmt.Sprintf("go movetime %d", movetime.Milliseconds())); err != nil {
-		return "", err
+		setMultiPV(1)
+		return "", nil, err
 	}
+	candidates := map[int]pvCandidate{}
 	for {
 		line, err := m.readLine(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				m.drainBestmove()
-				return "", ctx.Err()
+				setMultiPV(1)
+				return "", nil, ctx.Err()
 			}
-			return "", err
+			return "", nil, err
+		}
+		if multipv > 1 {
+			if idx, cand, ok := parseMultiPVLine(line); ok {
+				candidates[idx] = cand
+			}
 		}
 		if strings.HasPrefix(line, "bestmove") {
 			fields := strings.Fields(line)
 			if len(fields) < 2 || fields[1] == "(none)" {
-				return "", errors.New("engine reported no move")
+				setMultiPV(1)
+				return "", nil, errors.New("engine reported no move")
 			}
-			return fields[1], nil
+			setMultiPV(1)
+			return fields[1], scoredMoves(candidates), nil
 		}
 	}
 }
